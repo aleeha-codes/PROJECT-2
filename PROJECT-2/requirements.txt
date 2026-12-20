@@ -1,0 +1,11 @@
+flask
+pandas==3.0.5
+numpy
+scikit-learn==1.9.1
+joblib
+requests
+
+python-dotenv
+matplotlib
+pydantic>=2
+pydantic-settings>=2

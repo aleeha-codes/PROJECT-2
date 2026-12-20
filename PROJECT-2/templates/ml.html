@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PriceLab | Price Predictor</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<aside class="sidebar">
+  <div class="brand">Price<span>Lab</span></div>
+  <nav><a href="/">Project 1 · Data Dashboard</a><a href="/ml" class="active">Project 2 · Price Predictor</a></nav>
+  <p class="side-note">Project 1 + Project 2<br>ETL, EDA &amp; Machine Learning</p>
+</aside>
+
+<div class="page">
+{% set d = r.dataset %}{% set c = r.classification %}{% set g = r.regression %}
+<header class="topbar">
+  <div><h1>Price Predictor</h1><p>Project 2 · Model results, charts and live prediction</p></div>
+  <a class="btn ghost small" href="#predict" style="text-decoration:none">Jump to predictor</a>
+</header>
+
+<main class="container">
+
+  <section class="hero">
+    <h2>Can we predict a product's price?</h2>
+    <p>Two scikit-learn pipelines learn from {{ d.rows }} clean products: a classifier picks the price tier
+       (Low / Medium / High) and a regressor estimates the actual price.</p>
+  </section>
+
+  <section class="stats">
+    <div class="stat"><div class="v">{{ d.rows }}</div><div class="l">Rows &middot; {{ d.columns }} columns</div></div>
+    <div class="stat"><div class="v">{{ d.train_rows }} / {{ d.test_rows }}</div><div class="l">Train / test split</div></div>
+    <div class="stat"><div class="v">{{ "%.1f"|format(c.test_accuracy * 100) }}%</div><div class="l">Tier accuracy (baseline {{ "%.0f"|format(c.baseline_accuracy * 100) }}%)</div></div>
+    <div class="stat"><div class="v">{{ "%.3f"|format(g.test_r2) }}</div><div class="l">Price R&sup2; on test set</div></div>
+    <div class="stat"><div class="v">${{ "%.0f"|format(g.test_mae) }}</div><div class="l">Average price error (MAE)</div></div>
+  </section>
+
+  <!-- ===== PREDICTOR ===== -->
+  <section class="card" id="predict">
+    <h2>Predict a product's price</h2>
+    <div class="predictor">
+      <form class="predict" id="predictForm" method="post" action="/ml#predict">
+        {% for k in categorical %}
+        <label>{{ k }}
+          <select name="{{ k }}" id="f_{{ k }}">{% for o in r.options[k] %}<option {{ 'selected' if o == values[k] }}>{{ o }}</option>{% endfor %}</select>
+        </label>
+        {% endfor %}
+        {% for k in numeric %}
+        <label>{{ k.replace('_', ' ') }}
+          <input type="number" step="any" min="0" name="{{ k }}" id="f_{{ k }}" value="{{ values[k] }}" required>
+        </label>
+        {% endfor %}
+        <div class="actions">
+          <button class="btn" type="submit">Predict price</button>
+          <button class="btn dice" type="button" id="randomBtn"><span class="die">&#127922;</span> Random product</button>
+        </div>
+      </form>
+
+      <div class="result" id="result">
+        {% if error %}
+          <div class="placeholder">{{ error }}</div>
+        {% elif prediction %}
+          <div class="eyebrow">Estimated price</div>
+          <div class="price">${{ "%.2f"|format(prediction.price) }}</div>
+          <span class="tier {{ prediction.tier }}">{{ prediction.tier }} price tier</span>
+          {% for t, p in prediction.probabilities.items() %}
+          <div class="prob"><span>{{ t }}</span><div class="bar"><i style="width:{{ '%.0f'|format(p * 100) }}%"></i></div><span>{{ "%.0f"|format(p * 100) }}%</span></div>
+          {% endfor %}
+        {% else %}
+          <div class="placeholder">Fill in the fields and press <b>Predict price</b>,<br>or hit <b>Random product</b> and let the model pick everything.</div>
+        {% endif %}
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== CHARTS ===== -->
+  <section class="grid-2">
+    <div class="card"><h3>Price distribution</h3><div class="chart-box"><canvas id="chHist"></canvas></div></div>
+    <div class="card"><h3>Model comparison: tier accuracy (higher is better)</h3><div class="chart-box"><canvas id="chClf"></canvas></div></div>
+    <div class="card"><h3>Model comparison: price error, RMSE (lower is better)</h3><div class="chart-box"><canvas id="chReg"></canvas></div></div>
+    <div class="card"><h3>Actual vs predicted price (test set)</h3><div class="chart-box"><canvas id="chScatter"></canvas></div></div>
+    <div class="card"><h3>What drives the price? (feature importance)</h3><div class="chart-box"><canvas id="chImp"></canvas></div></div>
+
+    <div class="card">
+      <h3>Confusion matrix (price tier)</h3>
+      {% set mx = c.confusion_matrix | map('max') | max %}
+      <div class="heat">
+        <div></div>{% for t in tiers %}<div class="h">Pred. {{ t }}</div>{% endfor %}
+        {% for row in c.confusion_matrix %}{% set i = loop.index0 %}
+          <div class="h">Actual {{ tiers[i] }}</div>
+          {% for n in row %}
+            {% set a = (0.12 + 0.88 * n / mx) if mx else 0.12 %}
+            <div class="cell" style="background:{% if loop.index0 == i %}rgba(45,212,191,{{ '%.2f'|format(a) }}){% else %}rgba(251,113,133,{{ '%.2f'|format(a * 0.8) }}){% endif %}">{{ n }}</div>
+          {% endfor %}
+        {% endfor %}
+        <div class="axis">Teal = correct predictions, red = mistakes</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== DETAILS ===== -->
+  <section class="grid-2">
+    <div class="card">
+      <h3>Dataset &amp; preprocessing</h3>
+      <p class="muted">Price tiers: Low up to ${{ d.tier_limits[0] }}, Medium up to ${{ d.tier_limits[1] }}, High above. {{ d.rejected }} rows were rejected by the ETL.</p>
+      <div class="table-wrap"><table><tr><th>Column</th><th>Missing</th><th>Handling</th></tr>
+      {% for p in r.preprocessing %}<tr><td>{{ p.column }}</td><td>{{ p.missing }}</td><td>{{ p.handling }}</td></tr>{% endfor %}
+      </table></div>
+    </div>
+
+    <div class="card">
+      <h3>Best models</h3>
+      <table class="kv">
+        <tr><td>Tier classifier</td><td><span class="pill">{{ c.best_model }}</span></td></tr>
+        <tr><td>Parameters</td><td>{{ c.best_params }}</td></tr>
+        <tr><td>5-fold CV accuracy</td><td>{{ "%.3f"|format(c.cv_score) }}</td></tr>
+        <tr><td>Test accuracy</td><td>{{ "%.3f"|format(c.test_accuracy) }} (baseline {{ "%.3f"|format(c.baseline_accuracy) }})</td></tr>
+        <tr><td>Price regressor</td><td><span class="pill">{{ g.best_model }}</span></td></tr>
+        <tr><td>Parameters</td><td>{{ g.best_params }}</td></tr>
+        <tr><td>CV RMSE</td><td>{{ "%.2f"|format(g.cv_rmse) }}</td></tr>
+        <tr><td>Test MSE / RMSE / MAE</td><td>{{ "%.0f"|format(g.test_mse) }} / {{ "%.2f"|format(g.test_rmse) }} / {{ "%.2f"|format(g.test_mae) }}</td></tr>
+        <tr><td>Test R&sup2;</td><td>{{ "%.3f"|format(g.test_r2) }}</td></tr>
+      </table>
+    </div>
+  </section>
+</main>
+<footer class="footer">scikit-learn Pipeline &nbsp;|&nbsp; Flask &nbsp;|&nbsp; Chart.js</footer>
+</div>
+
+<script id="mlData" type="application/json">{{ {
+  "tiers": tiers,
+  "classification": c.comparison,
+  "regression": g.comparison,
+  "charts": charts
+}|tojson }}</script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="/static/ml.js"></script>
+</body></html>
