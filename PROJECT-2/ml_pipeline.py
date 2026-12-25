@@ -1,256 +1,455 @@
-"""Predict product prices from DummyJSON data with scikit-learn.
 
-Run:  python run_project.py --train          (starts bundled product API)
-      python ml_pipeline.py --data x.json   (uses a saved JSON file)
-"""
-import argparse
-import json
+"""Highly Rated Products — Machine Learning Pipeline."""
+
+from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
-from sklearn.dummy import DummyClassifier, DummyRegressor
-from sklearn.ensemble import (GradientBoostingClassifier, GradientBoostingRegressor,
-                              RandomForestClassifier, RandomForestRegressor)
+
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.metrics import (accuracy_score, classification_report, confusion_matrix,
-                             mean_absolute_error, mean_squared_error, r2_score)
-from sklearn.inspection import permutation_importance
-from sklearn.model_selection import (GridSearchCV, KFold, StratifiedKFold,
-                                     cross_val_score, train_test_split)
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    roc_auc_score,
+    confusion_matrix,
+)
+from sklearn.model_selection import (
+    train_test_split,
+    GridSearchCV,
+    StratifiedKFold,
+)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 import ecommerce_pipeline as etl
 
-NUMERIC = ["rating", "discount_pct", "stock"]
-CATEGORICAL = ["category", "brand", "availability"]
-TIERS = ["Low", "Medium", "High"]
-SEED = 42
+
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "model.joblib"
+
+NUMERIC = (
+    "price",
+    "log_price",
+    "price_outlier",
+    "category_relative_price",
+)
+
+CATEGORICAL = (
+    "category",
+    "availability",
+)
+
+FEATURES = list(NUMERIC + CATEGORICAL)
+TARGET = "highly_rated"
 
 
-# ---------- ETL (your Project 1 functions) ----------
-def load_data(path=None):
-    """Extract, transform and validate with ecommerce_pipeline.py."""
-    if path:
-        with open(path, encoding="utf-8") as f:
-            payload = json.load(f)
-            products = payload["products"] if isinstance(payload, dict) else payload
-    else:
-        products = etl.extract()
-    raw = pd.DataFrame(products)
-    clean, rejected = etl.validate(etl.transform(products))
-    data = clean[NUMERIC + CATEGORICAL + ["price"]].reset_index(drop=True)
-    # count blanks in the raw data, because your ETL already fills missing brands
-    source = {"discount_pct": "discountPercentage", "availability": "availabilityStatus"}
-    data.attrs["missing"] = {c: int(raw[source.get(c, c)].isna().sum())
-                             for c in NUMERIC + CATEGORICAL}
-    return data, len(rejected)
+def get_clean_data():
+    """Get validated product data from Project 1 ETL."""
+    extracted = etl.extract()
+    transformed = etl.transform(extracted)
+    clean, rejected = etl.validate(transformed)
+
+    if clean.empty:
+        raise ValueError("No clean products available for ML training.")
+
+    required = {"price", "rating", "category", "availability"}
+    missing = required - set(clean.columns)
+
+    if missing:
+        raise ValueError(
+            f"Required columns missing from ETL data: {sorted(missing)}"
+        )
+
+    return clean.copy()
 
 
-# ---------- preprocessing + model ----------
-def make_pipeline(model):
-    numeric = Pipeline([("impute", SimpleImputer(strategy="median")),
-                        ("scale", StandardScaler())])
-    categorical = Pipeline([("impute", SimpleImputer(strategy="constant", fill_value="Unknown")),
-                            ("onehot", OneHotEncoder(handle_unknown="ignore"))])
-    preprocess = ColumnTransformer([("num", numeric, NUMERIC),
-                                    ("cat", categorical, CATEGORICAL)])
-    return Pipeline([("preprocess", preprocess), ("model", model)])
+def prepare_features(data, category_means=None, global_mean=None,
+                     lower_bound=None, upper_bound=None):
+    """Create model features using training-data statistics."""
 
+    df = data.copy()
 
-def log_target(model):
-    """Prices are very skewed, so regressors learn log(price)."""
-    return TransformedTargetRegressor(regressor=model, func=np.log1p, inverse_func=np.expm1)
+    df["price"] = pd.to_numeric(df["price"], errors="coerce")
+    df["rating"] = pd.to_numeric(df["rating"], errors="coerce")
 
+    if category_means is None:
+        category_means = df.groupby("category")["price"].mean()
 
-def search(candidates, X, y, cv, scoring):
-    """cross_val_score with defaults, then GridSearchCV; pick the best by CV score."""
-    table, best = [], None
-    for name, (model, grid) in candidates.items():
-        pipe = make_pipeline(model)
-        default = cross_val_score(pipe, X, y, cv=cv, scoring=scoring).mean()
-        gs = GridSearchCV(pipe, grid or {}, cv=cv, scoring=scoring).fit(X, y)
-        table.append({"model": name, "default_cv": float(default), "tuned_cv": float(gs.best_score_)})
-        # the baseline is only for comparison, never selected
-        if name != "Baseline" and (best is None or gs.best_score_ > best[1].best_score_):
-            best = (name, gs)
-    return table, best[0], best[1]
+    if global_mean is None:
+        global_mean = df["price"].mean()
 
+    if lower_bound is None or upper_bound is None:
+        q1 = df["price"].quantile(0.25)
+        q3 = df["price"].quantile(0.75)
+        iqr = q3 - q1
+        lower_bound = q1 - 1.5 * iqr
+        upper_bound = q3 + 1.5 * iqr
 
-def classifiers():
-    return {
-        "Baseline": (DummyClassifier(strategy="most_frequent"), None),
-        "Logistic Regression": (LogisticRegression(max_iter=5000),
-                                {"model__C": [0.1, 1, 10]}),
-        "Random Forest": (RandomForestClassifier(random_state=SEED),
-                          {"model__n_estimators": [100, 300], "model__max_depth": [None, 5, 10]}),
-        "Gradient Boosting": (GradientBoostingClassifier(random_state=SEED),
-                              {"model__learning_rate": [0.05, 0.1], "model__max_depth": [2, 3]}),
+    category_average = (
+        df["category"].map(category_means).fillna(global_mean)
+    )
+
+    df["log_price"] = np.log1p(df["price"].clip(lower=0))
+
+    df["price_outlier"] = (
+        (df["price"] < lower_bound) |
+        (df["price"] > upper_bound)
+    ).astype(int)
+
+    df["category_relative_price"] = (
+        df["price"] / category_average.replace(0, np.nan)
+    )
+
+    return df, {
+        "category_means": category_means.to_dict(),
+        "global_mean": float(global_mean),
+        "lower_bound": float(lower_bound),
+        "upper_bound": float(upper_bound),
     }
 
 
-def regressors():
-    p = "model__regressor__"
+def build_pipeline():
+    """Create preprocessing and classification pipeline."""
+
+    numeric_pipeline = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", StandardScaler()),
+    ])
+
+    categorical_pipeline = Pipeline([
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("encoder", OneHotEncoder(handle_unknown="ignore")),
+    ])
+
+    preprocessing = ColumnTransformer([
+        ("numeric", numeric_pipeline, list(NUMERIC)),
+        ("categorical", categorical_pipeline, list(CATEGORICAL)),
+    ])
+
+    return preprocessing
+
+
+def get_models(preprocessing):
+    """Create baseline and machine learning models."""
+
     return {
-        "Baseline": (log_target(DummyRegressor()), None),
-        "Ridge Regression": (log_target(Ridge()), {p + "alpha": [0.1, 1, 10]}),
-        "Random Forest": (log_target(RandomForestRegressor(random_state=SEED)),
-                          {p + "n_estimators": [100, 300], p + "max_depth": [None, 5, 10]}),
-        "Gradient Boosting": (log_target(GradientBoostingRegressor(random_state=SEED)),
-                              {p + "learning_rate": [0.05, 0.1], p + "max_depth": [2, 3]}),
+        "Dummy Classifier": Pipeline([
+            ("preprocessing", preprocessing),
+            ("model", DummyClassifier(strategy="most_frequent")),
+        ]),
+
+        "Logistic Regression": Pipeline([
+            ("preprocessing", preprocessing),
+            ("model", LogisticRegression(
+                max_iter=2000,
+                class_weight="balanced"
+            )),
+        ]),
+
+        "Random Forest": Pipeline([
+            ("preprocessing", preprocessing),
+            ("model", RandomForestClassifier(
+                random_state=42,
+                class_weight="balanced"
+            )),
+        ]),
+
+        "Gradient Boosting": Pipeline([
+            ("preprocessing", preprocessing),
+            ("model", GradientBoostingClassifier(random_state=42)),
+        ]),
     }
 
 
-def to_tier(prices, edges):
-    return np.array(TIERS)[np.searchsorted(edges, prices)]
+def evaluate_model(model, X_test, y_test):
+    """Calculate all required classification metrics."""
+
+    predictions = model.predict(X_test)
+    probabilities = model.predict_proba(X_test)[:, 1]
+
+    return {
+        "accuracy": float(accuracy_score(y_test, predictions)),
+        "precision": float(
+            precision_score(y_test, predictions, zero_division=0)
+        ),
+        "recall": float(
+            recall_score(y_test, predictions, zero_division=0)
+        ),
+        "f1": float(
+            f1_score(y_test, predictions, zero_division=0)
+        ),
+        "roc_auc": float(roc_auc_score(y_test, probabilities)),
+        "confusion_matrix": confusion_matrix(
+            y_test, predictions, labels=[0, 1]
+        ).tolist(),
+    }
 
 
-def train(df, rejected):
-    X, price = df[NUMERIC + CATEGORICAL], df["price"]
-    X_train, X_test, p_train, p_test = train_test_split(
-        X, price, test_size=0.2, random_state=SEED,
-        stratify=pd.qcut(price, 3, labels=False))
-    # tier limits come from TRAINING prices only, so nothing leaks from the test set
-    edges = np.quantile(p_train, [1 / 3, 2 / 3])
-    y_train, y_test = to_tier(p_train, edges), to_tier(p_test, edges)
-    print("Training class balance:", pd.Series(y_train).value_counts().to_dict())
-    print("Test class balance:", pd.Series(y_test).value_counts().to_dict())
+def train_and_save():
+    """Train, tune, evaluate and save the final model."""
 
-    c_table, c_name, clf = search(classifiers(), X_train, y_train,
-                                  StratifiedKFold(5, shuffle=True, random_state=SEED), "accuracy")
-    r_table, r_name, reg = search(regressors(), X_train, p_train,
-                                  KFold(5, shuffle=True, random_state=SEED),
-                                  "neg_root_mean_squared_error")
-    for row in r_table:  # sklearn returns negative errors; show them as positive RMSE
-        row["default_cv"], row["tuned_cv"] = -row["default_cv"], -row["tuned_cv"]
+    clean = get_clean_data()
 
-    tier_pred, price_pred = clf.predict(X_test), reg.predict(X_test)
-    baseline = DummyClassifier(strategy="most_frequent").fit(X_train, y_train)
-    mse = mean_squared_error(p_test, price_pred)
+    clean[TARGET] = (clean["rating"] >= 4).astype(int)
 
-    # data for the charts on the Model Results page (drawn in the browser)
-    importance = permutation_importance(reg, X_test, p_test, n_repeats=10, random_state=SEED,
-                                        scoring="neg_mean_absolute_error").importances_mean
-    importance = np.clip(importance, 0, None)
-    importance = importance / importance.sum() if importance.sum() else importance
-    counts, edges_h = np.histogram(df["price"], bins=12)
-    charts = {
-        "price_hist": {"labels": [f"{edges_h[i]:.0f}-{edges_h[i + 1]:.0f}" for i in range(len(counts))],
-                       "counts": [int(c) for c in counts]},
-        "actual_vs_pred": [{"x": round(float(a), 2), "y": round(float(b), 2)}
-                           for a, b in zip(p_test, price_pred)],
-        "importance": sorted(({"feature": c, "value": round(float(v), 4)}
-                              for c, v in zip(NUMERIC + CATEGORICAL, importance)),
-                             key=lambda d: -d["value"]),
+    class_counts = clean[TARGET].value_counts()
+
+    if len(class_counts) != 2 or class_counts.min() < 5:
+        raise ValueError(
+            "Both target classes need at least 5 products for "
+            "stratified 5-fold cross-validation."
+        )
+
+    train_raw, test_raw = train_test_split(
+        clean,
+        test_size=0.20,
+        random_state=42,
+        stratify=clean[TARGET],
+    )
+
+    train_data, feature_stats = prepare_features(train_raw)
+
+    test_data, _ = prepare_features(
+        test_raw,
+        category_means=pd.Series(feature_stats["category_means"]),
+        global_mean=feature_stats["global_mean"],
+        lower_bound=feature_stats["lower_bound"],
+        upper_bound=feature_stats["upper_bound"],
+    )
+
+    X_train = train_data[FEATURES]
+    X_test = test_data[FEATURES]
+
+    y_train = train_data[TARGET]
+    y_test = test_data[TARGET]
+
+    preprocessing = build_pipeline()
+    models = get_models(preprocessing)
+
+    cv = StratifiedKFold(
+        n_splits=5,
+        shuffle=True,
+        random_state=42,
+    )
+
+    comparisons = {}
+    best_name = None
+    best_score = -1
+    best_model = None
+
+    for name, model in models.items():
+
+        if name == "Dummy Classifier":
+            model.fit(X_train, y_train)
+            comparisons[name] = {
+                "cv_f1": None,
+                "test": evaluate_model(model, X_test, y_test),
+            }
+            continue
+
+        if name == "Logistic Regression":
+            parameters = {
+                "model__C": [0.01, 0.1, 1, 10],
+            }
+
+        elif name == "Random Forest":
+            parameters = {
+                "model__n_estimators": [100, 200],
+                "model__max_depth": [None, 5, 10],
+            }
+
+        else:
+            parameters = {
+                "model__n_estimators": [100, 200],
+                "model__learning_rate": [0.05, 0.1],
+            }
+
+        search = GridSearchCV(
+            estimator=model,
+            param_grid=parameters,
+            scoring="f1",
+            cv=cv,
+            n_jobs=-1,
+            refit=True,
+        )
+
+        search.fit(X_train, y_train)
+
+        tuned_model = search.best_estimator_
+        cv_f1 = float(search.best_score_)
+        test_metrics = evaluate_model(tuned_model, X_test, y_test)
+
+        comparisons[name] = {
+            "cv_f1": cv_f1,
+            "best_parameters": search.best_params_,
+            "test": test_metrics,
+        }
+
+        if cv_f1 > best_score:
+            best_score = cv_f1
+            best_name = name
+            best_model = tuned_model
+
+    if best_model is None:
+        raise RuntimeError("No machine learning model was trained.")
+
+    best_test = evaluate_model(best_model, X_test, y_test)
+
+    try:
+        feature_names = (
+            best_model.named_steps["preprocessing"]
+            .get_feature_names_out()
+            .tolist()
+        )
+
+        classifier = best_model.named_steps["model"]
+
+        if hasattr(classifier, "feature_importances_"):
+            importances = classifier.feature_importances_
+        elif hasattr(classifier, "coef_"):
+            importances = np.abs(classifier.coef_[0])
+        else:
+            importances = np.zeros(len(feature_names))
+
+        feature_importance = sorted(
+            [
+                {"feature": name, "importance": float(value)}
+                for name, value in zip(feature_names, importances)
+            ],
+            key=lambda item: item["importance"],
+            reverse=True,
+        )
+
+    except (AttributeError, ValueError):
+        feature_importance = []
+
+    defaults = {
+        "price": float(clean["price"].median()),
+        "category": str(clean["category"].mode().iloc[0]),
+        "availability": str(clean["availability"].mode().iloc[0]),
     }
 
     results = {
-        "charts": charts,
-        "ranges": {c: [float(X_train[c].min()), float(X_train[c].max())] for c in NUMERIC},
-        "brand_by_category": {cat: sorted(g["brand"].dropna().unique().tolist())
-                              for cat, g in X_train.groupby("category")},
-        "dataset": {"rows": len(df), "columns": df.shape[1], "rejected": int(rejected),
-                    "train_rows": len(X_train), "test_rows": len(X_test),
-                    "tier_limits": [round(float(e), 2) for e in edges]},
-        "preprocessing": [
-            {"column": c, "missing": df.attrs["missing"][c],
-             "handling": ("median fill, then StandardScaler" if c in NUMERIC
-                          else "fill 'Unknown', then OneHotEncoder")}
-            for c in NUMERIC + CATEGORICAL],
-        "classification": {
-            "comparison": c_table, "best_model": c_name, "best_params": clf.best_params_,
-            "cv_score": float(clf.best_score_),
-            "test_accuracy": float(accuracy_score(y_test, tier_pred)),
-            "baseline_accuracy": float(accuracy_score(y_test, baseline.predict(X_test))),
-            "confusion_matrix": confusion_matrix(y_test, tier_pred, labels=TIERS).tolist(),
-            "report": classification_report(y_test, tier_pred, labels=TIERS, zero_division=0)},
-        "regression": {
-            "comparison": r_table, "best_model": r_name, "best_params": reg.best_params_,
-            "cv_rmse": float(-reg.best_score_), "test_mse": float(mse),
-            "test_rmse": float(np.sqrt(mse)),
-            "test_mae": float(mean_absolute_error(p_test, price_pred)),
-            "test_r2": float(r2_score(p_test, price_pred))},
-        "options": {c: sorted(X_train[c].dropna().unique().tolist()) for c in CATEGORICAL},
-        "defaults": {**{c: float(X_train[c].median()) for c in NUMERIC},
-                     **{c: str(X_train[c].mode()[0]) for c in CATEGORICAL}},
+        "dataset": {
+            "total_products": int(len(clean)),
+            "train_rows": int(len(train_data)),
+            "test_rows": int(len(test_data)),
+            "highly_rated_count": int(clean[TARGET].sum()),
+            "not_highly_rated_count": int(
+                (clean[TARGET] == 0).sum()
+            ),
+        },
+        "defaults": defaults,
+        "best_model": best_name,
+        "best_cv_f1": float(best_score),
+        "final_metrics": best_test,
+        "comparisons": comparisons,
+        "feature_importance": feature_importance,
     }
-    return {"classifier": clf.best_estimator_, "regressor": reg.best_estimator_, "results": results}
+
+    bundle = {
+        "model": best_model,
+        "results": results,
+        "feature_stats": feature_stats,
+        "categories": sorted(clean["category"].dropna().astype(str).unique()),
+        "availability_values": sorted(
+            clean["availability"].dropna().astype(str).unique()
+        ),
+        "feature_names": FEATURES,
+    }
+
+    joblib.dump(bundle, MODEL_PATH)
+
+    print("\nHIGHLY RATED PRODUCT MODEL")
+    print("-------------------------")
+    print("Best model:", best_name)
+    print("Cross-validation F1:", round(best_score, 4))
+    print("Test metrics:", best_test)
+    print("Saved model:", MODEL_PATH)
+
+    return bundle
+
+
+def _make_prediction_features(bundle, product):
+    """Convert user input into the trained model's feature format."""
+
+    price = float(product["price"])
+
+    if price < 0:
+        raise ValueError("Price cannot be negative.")
+
+    stats = bundle["feature_stats"]
+
+    category = str(product["category"])
+    availability = str(product["availability"])
+
+    category_average = stats["category_means"].get(
+        category,
+        stats["global_mean"],
+    )
+
+    row = pd.DataFrame([{
+        "price": price,
+        "log_price": np.log1p(price),
+        "price_outlier": int(
+            price < stats["lower_bound"] or
+            price > stats["upper_bound"]
+        ),
+        "category_relative_price": (
+            price / category_average if category_average else 0
+        ),
+        "category": category,
+        "availability": availability,
+    }])
+
+    return row[FEATURES]
 
 
 def predict(bundle, product):
-    row = pd.DataFrame([product], columns=NUMERIC + CATEGORICAL)
-    clf = bundle["classifier"]
-    probs = dict(zip(clf.classes_, clf.predict_proba(row)[0]))
-    return {"tier": str(clf.predict(row)[0]),
-            "probabilities": {t: float(probs.get(t, 0)) for t in TIERS},
-            "price": float(bundle["regressor"].predict(row)[0])}
+    """Predict whether a product is highly rated."""
 
+    features = _make_prediction_features(bundle, product)
+    model = bundle["model"]
 
-def numeric_ranges(bundle):
-    """Min/max for each numeric input (older saved models: estimated from the scaler)."""
-    r = bundle["results"].get("ranges")
-    if r:
-        return r
-    scaler = bundle["regressor"].named_steps["preprocess"].named_transformers_["num"].named_steps["scale"]
-    out = {}
-    for c, m, sd in zip(NUMERIC, scaler.mean_, scaler.scale_):
-        lo, hi = max(0.0, m - 2 * sd), m + 2 * sd
-        out[c] = [lo, min(hi, 5.0) if c == "rating" else hi]
-    return out
+    prediction = int(model.predict(features)[0])
+    probability = float(model.predict_proba(features)[0, 1])
+
+    return {
+        "prediction": prediction,
+        "label": (
+            "Highly Rated" if prediction == 1
+            else "Not Highly Rated"
+        ),
+        "probability": probability,
+        "highly_rated_probability": probability,
+    }
 
 
 def random_product(bundle, rng=None):
-    """Pick every input at random (a brand that really sells in the chosen category)."""
+    """Generate a random valid product input."""
+
     rng = rng or np.random.default_rng()
-    res = bundle["results"]
-    category = str(rng.choice(res["options"]["category"]))
-    brands = res.get("brand_by_category", {}).get(category) or res["options"]["brand"]
-    rg = numeric_ranges(bundle)
-    return {"category": category,
-            "brand": str(rng.choice(brands)),
-            "availability": str(rng.choice(res["options"]["availability"])),
-            "rating": round(float(rng.uniform(*rg["rating"])), 1),
-            "discount_pct": round(float(rng.uniform(*rg["discount_pct"])), 1),
-            "stock": int(round(rng.uniform(*rg["stock"])))}
+    defaults = bundle["results"]["defaults"]
 
+    categories = bundle["categories"]
+    availability_values = bundle["availability_values"]
 
-def print_report(r, example, prediction):
-    d, c, g = r["dataset"], r["classification"], r["regression"]
-    line = lambda title: print(f"\n=== {title} ===")
-    line("DATASET INFORMATION")
-    print(f"Rows: {d['rows']}  Columns: {d['columns']}  Rejected: {d['rejected']}")
-    print(f"Train: {d['train_rows']}  Test: {d['test_rows']}")
-    print(f"Low <= {d['tier_limits'][0]} < Medium <= {d['tier_limits'][1]} < High")
-    line("PREPROCESSING SUMMARY")
-    print(pd.DataFrame(r["preprocessing"]).to_string(index=False))
-    line("MODEL COMPARISON: price tier (accuracy)")
-    print(pd.DataFrame(c["comparison"]).round(3).to_string(index=False))
-    line("BEST MODEL / PARAMETERS / CV SCORE")
-    print(f"Model: {c['best_model']}\nParameters: {c['best_params']}")
-    print(f"Mean 5-fold CV accuracy: {c['cv_score']:.3f}")
-    line("TEST ACCURACY")
-    print(f"{c['test_accuracy']:.3f}  (baseline {c['baseline_accuracy']:.3f})")
-    print(c["report"])
-    line("CONFUSION MATRIX (rows = actual, columns = predicted)")
-    print(pd.DataFrame(c["confusion_matrix"], index=TIERS, columns=TIERS))
-    line("PRICE REGRESSION")
-    print(pd.DataFrame(g["comparison"]).round(2).to_string(index=False), "  <- CV RMSE")
-    print(f"Model: {g['best_model']}\nParameters: {g['best_params']}")
-    print(f"CV RMSE: {g['cv_rmse']:.2f}  Test MSE: {g['test_mse']:.2f}  "
-          f"RMSE: {g['test_rmse']:.2f}  MAE: {g['test_mae']:.2f}  R2: {g['test_r2']:.3f}")
-    line("PREDICTION FOR NEW INPUT")
-    print(example)
-    print(f"Predicted tier: {prediction['tier']}  Predicted price: {prediction['price']:.2f}")
+    return {
+        "price": round(
+            float(defaults["price"]) * float(rng.uniform(0.5, 1.5)),
+            2,
+        ),
+        "category": str(rng.choice(categories)),
+        "availability": str(rng.choice(availability_values)),
+    }
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", help="saved DummyJSON file instead of the live API")
-    bundle = train(*load_data(parser.parse_args().data))
-    joblib.dump(bundle, "model.joblib")
-    example = bundle["results"]["defaults"]
-    print_report(bundle["results"], example, predict(bundle, example))
-    print("\nSaved model.joblib")
+    train_and_save()
