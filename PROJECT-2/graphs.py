@@ -1,57 +1,137 @@
-"""Three graphs for Project 2, saved as PNGs in static/graphs/."""
+
+"""Visualization functions for the Highly Rated Product ML project."""
+
 from pathlib import Path
 
 import matplotlib
-matplotlib.use("Agg")  # draw without a screen (needed inside Flask/servers)
+matplotlib.use("Agg")
+
 import matplotlib.pyplot as plt
-import pandas as pd
-from sklearn.metrics import ConfusionMatrixDisplay
-
-OUT = Path(__file__).parent / "static" / "graphs"
-BLUE = "#2a78d6"
+import numpy as np
 
 
-def _save(fig, name):
-    OUT.mkdir(parents=True, exist_ok=True)
+BASE_DIR = Path(__file__).resolve().parent
+GRAPH_DIR = BASE_DIR / "static" / "graphs"
+GRAPH_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _save(fig, filename):
+    """Save a chart and close its figure."""
+    path = GRAPH_DIR / filename
     fig.tight_layout()
-    fig.savefig(OUT / name, dpi=150)
+    fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    return f"graphs/{name}"
+    return path
 
 
-def price_distribution(prices):
-    """Graph 1. prices: the price column of the clean data."""
-    fig, ax = plt.subplots(figsize=(8, 5))
-    ax.hist(pd.Series(prices).dropna(), bins=30, color=BLUE, edgecolor="white")
-    ax.set(title="Product Price Distribution", xlabel="Price",
-           ylabel="Number of products")
-    ax.spines[["top", "right"]].set_visible(False)
-    return _save(fig, "price_distribution.png")
+def model_comparison(scores, metric="F1 Score"):
+    """Plot model comparison using F1 scores."""
 
+    names = list(scores.keys())
+    values = list(scores.values())
 
-def model_comparison(scores, metric="CV score"):
-    """Graph 2. scores: {model name: score}, e.g. search.best_score_ per model."""
-    s = pd.Series(scores).sort_values()
-    fig, ax = plt.subplots(figsize=(8, 5))
-    bars = ax.barh(s.index, s.values, color=BLUE, height=0.6)
-    ax.bar_label(bars, fmt="%.3f", padding=4)
-    ax.set(title="Model Comparison", xlabel=metric)
-    ax.margins(x=0.12)
-    ax.spines[["top", "right"]].set_visible(False)
+    fig, ax = plt.subplots(figsize=(9, 5))
+
+    bars = ax.bar(names, values)
+
+    ax.set_title("Machine Learning Model Comparison")
+    ax.set_ylabel(metric)
+    ax.set_ylim(0, 1)
+    ax.tick_params(axis="x", rotation=15)
+    ax.grid(axis="y", alpha=0.25)
+
+    for bar, value in zip(bars, values):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height(),
+            f"{value:.3f}",
+            ha="center",
+            va="bottom",
+        )
+
     return _save(fig, "model_comparison.png")
 
 
-def price_bands(prices, train_prices):
-    """Turn prices into Low / Medium / High, using cut-offs from TRAINING data."""
-    low, high = pd.Series(train_prices).quantile([1 / 3, 2 / 3])
-    return ["Low" if p <= low else "Medium" if p <= high else "High"
-            for p in prices]
+def confusion_heatmap(
+    y_true,
+    y_pred,
+    labels=("Not Highly Rated", "Highly Rated"),
+):
+    """Create a binary classification confusion matrix."""
 
+    from sklearn.metrics import confusion_matrix
 
-def confusion_heatmap(y_true, y_pred, labels=("Low", "Medium", "High")):
-    """Graph 3. y_true / y_pred must be class labels, not raw prices."""
-    fig, ax = plt.subplots(figsize=(6, 5))
-    ConfusionMatrixDisplay.from_predictions(
-        y_true, y_pred, labels=list(labels), cmap="Blues", ax=ax)
-    ax.set_title("Confusion Matrix")
+    matrix = confusion_matrix(
+        y_true,
+        y_pred,
+        labels=[0, 1],
+    )
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+
+    image = ax.imshow(matrix, cmap="Blues")
+    fig.colorbar(image, ax=ax)
+
+    ax.set_title("Highly Rated Product Confusion Matrix")
+    ax.set_xlabel("Predicted Label")
+    ax.set_ylabel("Actual Label")
+
+    ax.set_xticks([0, 1])
+    ax.set_yticks([0, 1])
+    ax.set_xticklabels(labels, rotation=15)
+    ax.set_yticklabels(labels)
+
+    for row in range(2):
+        for col in range(2):
+            ax.text(
+                col,
+                row,
+                str(matrix[row, col]),
+                ha="center",
+                va="center",
+                color="black",
+                fontsize=13,
+            )
+
     return _save(fig, "confusion_matrix.png")
+
+
+def feature_importance_chart(feature_importance):
+    """Plot the most important model features."""
+
+    items = feature_importance[:10]
+
+    if not items:
+        raise ValueError("No feature importance data available.")
+
+    names = [item["feature"] for item in items]
+    values = [item["importance"] for item in items]
+
+    fig, ax = plt.subplots(figsize=(9, 6))
+
+    positions = np.arange(len(names))
+
+    ax.barh(positions, values)
+    ax.set_yticks(positions)
+    ax.set_yticklabels(names)
+    ax.invert_yaxis()
+
+    ax.set_title("Highly Rated Prediction - Feature Importance")
+    ax.set_xlabel("Importance")
+
+    return _save(fig, "feature_importance.png")
+
+
+def price_distribution(prices):
+    """Plot the product price distribution."""
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+
+    ax.hist(prices, bins=12, edgecolor="black")
+
+    ax.set_title("Product Price Distribution")
+    ax.set_xlabel("Price")
+    ax.set_ylabel("Number of Products")
+    ax.grid(axis="y", alpha=0.2)
+
+    return _save(fig, "price_distribution.png")
