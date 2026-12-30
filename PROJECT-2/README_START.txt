@@ -21,3 +21,4 @@ The original saved ML model is included, using the same product data.
 Project 1 reuse: ecommerce_pipeline.py, product_api.py, settings.py, products.json.
 Project 2: app.py, ml_pipeline.py, ml_routes.py, model.joblib, graphs.py,
 static/, templates/, output/. No redundant Project 1 app or second dashboard.
+Contributor: Tehreem Adeel
