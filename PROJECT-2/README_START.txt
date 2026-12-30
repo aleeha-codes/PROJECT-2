@@ -21,3 +21,9 @@ The original saved ML model is included, using the same product data.
 Project 1 reuse: ecommerce_pipeline.py, product_api.py, settings.py, products.json.
 Project 2: app.py, ml_pipeline.py, ml_routes.py, model.joblib, graphs.py,
 static/, templates/, output/. No redundant Project 1 app or second dashboard.
+Contributor: Tehreem Adeel
+How to Run (Windows):
+1. python -m venv .venv
+2. .venv\Scripts\activate
+3. pip install -r requirements.txt
+4. python run_project.py
